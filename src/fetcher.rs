@@ -369,8 +369,12 @@ pub async fn is_safe_host(host: &str, port: u16, allow_private_ips: bool) -> boo
 
 /// Validate a parsed HTTP(S) or Gemini URL against SSRF policy.
 ///
-/// Always returns `false` for hostless URLs (`parsed.host_str()` is `None`).
+/// Always returns `false` for disallowed schemes (anything other than `http`,
+/// `https`, or `gemini`) and for hostless URLs (`parsed.host_str()` is `None` or empty).
 pub async fn check_url_ssrf(parsed: &reqwest::Url, allow_private_ips: bool) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https" | "gemini") {
+        return false;
+    }
     let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
         return false;
     };
@@ -1163,6 +1167,101 @@ mod tests {
             .unwrap()
             .collect();
         assert!(!resolved.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_check_url_ssrf_scheme_validation() -> Result<()> {
+        // Host-bearing URLs with disallowed schemes must be rejected regardless of allow_private_ips
+        let disallowed_host_bearing = [
+            "ftp://8.8.8.8/foo",
+            "gopher://8.8.8.8/",
+            "file://8.8.8.8/etc/passwd",
+            "ws://8.8.8.8/",
+            "wss://8.8.8.8/",
+            "ssh://8.8.8.8/",
+            "dict://8.8.8.8:2628/d:word",
+            "ldap://8.8.8.8/dc=example",
+            "javascript://8.8.8.8/%0aalert(1)",
+            "FTP://8.8.8.8/upper",
+            "ftp://127.0.0.1/local",
+            "file://127.0.0.1/etc/passwd",
+        ];
+        for raw in disallowed_host_bearing {
+            let parsed = reqwest::Url::parse(raw)?;
+            assert!(
+                parsed.host_str().is_some_and(|h| !h.is_empty()),
+                "fixture {raw} must carry a host to exercise scheme filtering"
+            );
+            assert!(
+                !check_url_ssrf(&parsed, false).await,
+                "disallowed scheme {raw} must be rejected when allow_private_ips = false"
+            );
+            assert!(
+                !check_url_ssrf(&parsed, true).await,
+                "disallowed scheme {raw} must be rejected when allow_private_ips = true"
+            );
+        }
+
+        // Hostless URLs (including allowed scheme without host) must still be rejected
+        for raw in [
+            "file:///etc/passwd",
+            "data:text/plain;base64,SGVsbG8=",
+            "mailto:user@8.8.8.8",
+            "gemini:///no-host",
+        ] {
+            let parsed = reqwest::Url::parse(raw)?;
+            assert!(
+                parsed.host_str().is_none_or(str::is_empty),
+                "fixture {raw} must be hostless"
+            );
+            assert!(
+                !check_url_ssrf(&parsed, false).await,
+                "hostless URL {raw} must be rejected when allow_private_ips = false"
+            );
+            assert!(
+                !check_url_ssrf(&parsed, true).await,
+                "hostless URL {raw} must be rejected when allow_private_ips = true"
+            );
+        }
+
+        // Valid public HTTP(S) and Gemini URLs (using numeric IP literals to avoid DNS flakiness)
+        for raw in [
+            "http://93.184.216.34/",
+            "https://93.184.216.34:8443/path",
+            "gemini://93.184.216.34/capsule",
+            "gemini://[2001:4860:4860::8888]/capsule",
+            "HTTPS://93.184.216.34/upper",
+            "GEMINI://93.184.216.34/upper",
+        ] {
+            let parsed = reqwest::Url::parse(raw)?;
+            assert!(
+                check_url_ssrf(&parsed, false).await,
+                "valid public URL {raw} must be allowed when allow_private_ips = false"
+            );
+            assert!(
+                check_url_ssrf(&parsed, true).await,
+                "valid public URL {raw} must be allowed when allow_private_ips = true"
+            );
+        }
+
+        // Allowed schemes pointing to loopback remain gated by allow_private_ips
+        for raw in [
+            "http://127.0.0.1/",
+            "https://127.0.0.1/",
+            "gemini://127.0.0.1/",
+        ] {
+            let parsed = reqwest::Url::parse(raw)?;
+            assert!(
+                !check_url_ssrf(&parsed, false).await,
+                "private URL {raw} must be rejected when allow_private_ips = false"
+            );
+            assert!(
+                check_url_ssrf(&parsed, true).await,
+                "private URL {raw} must be allowed when allow_private_ips = true"
+            );
+        }
+
+        Ok(())
     }
 
     #[tokio::test]
