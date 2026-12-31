@@ -976,15 +976,10 @@ impl BpaService for BasketServiceWrapper {
                 }
                 VerifyResult::Invalid(reason) => {
                     eprintln!(
-                        "WARNING: Signature verification failed for {}: {}",
+                        "WARNING: Signature verification failed for {}: {}. Dropping basket request bundle.",
                         source, reason
                     );
-                    if self.0.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "Basket request bundle dropped due to strict verification policy."
-                        );
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 VerifyResult::Unsigned => {
                     if self.0.policy == VerifyPolicy::Strict {
@@ -993,8 +988,11 @@ impl BpaService for BasketServiceWrapper {
                             source
                         );
                         return Ok(());
-                    } else if self.0.verbose {
-                        eprintln!("Received unsigned basket request bundle from {}", source);
+                    } else {
+                        eprintln!(
+                            "WARNING: Received unsigned basket request bundle from {} (allowed under warn policy).",
+                            source
+                        );
                     }
                 }
             }
@@ -1029,9 +1027,142 @@ impl BpaService for BasketServiceWrapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+    use dtnpm_core::cli_security::{KeyMaterial, KeyStore, VerifyPolicy, sign_bundle};
     use hardy_cbor::decode::FromCbor;
     use hardy_cbor::encode::{Encoder, Tagged, ToCbor};
+    use tokio::sync::mpsc;
+
+    struct MockServiceSink {
+        sent_tx: mpsc::UnboundedSender<Bytes>,
+    }
+
+    #[async_trait]
+    impl ServiceSink for MockServiceSink {
+        async fn unregister(&self) {}
+
+        async fn send(
+            &self,
+            stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
+        ) -> hardy_bpa::services::Result<hardy_bpv7::bundle::Id> {
+            let bytes = hardy_bpa::stream::concat_stream(stream, 1024 * 1024)
+                .await
+                .map_err(|e| match e {
+                    hardy_bpa::stream::ConcatError::Cancelled => {
+                        hardy_bpa::services::Error::StreamCancelled
+                    }
+                    hardy_bpa::stream::ConcatError::TooLarge { size, max } => {
+                        hardy_bpa::services::Error::PayloadTooLarge {
+                            size: size as u64,
+                            max: max as u64,
+                        }
+                    }
+                })?;
+            let id = hardy_bpv7::parse::parse(bytes.clone())
+                .map(|p| p.bundle.primary.id)
+                .unwrap_or_default();
+            let _ = self.sent_tx.send(bytes);
+            Ok(id)
+        }
+    }
+
+    fn build_empty_basket_bundle(
+        source: &str,
+        dest: &str,
+        req_id: &str,
+    ) -> Result<(hardy_bpv7::bundle::Bundle, Vec<u8>)> {
+        let req = BasketRequest {
+            experiment_tag: None,
+            version: 1,
+            req_id: req_id.to_string(),
+            reply_to: None,
+            default_lifetime: Some(60),
+            items: Vec::new(),
+        };
+        let mut encoder = Encoder::new();
+        Tagged::<44444, _>(&req).to_cbor(&mut encoder);
+        let payload = encoder.build();
+
+        let src_eid: Eid = source.parse()?;
+        let dst_eid: Eid = dest.parse()?;
+        let (bundle, bin) = Builder::new(src_eid, dst_eid)
+            .with_payload(payload.into())
+            .with_lifetime(std::time::Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow!("build failed: {e}"))?;
+        Ok((bundle, bin.into_vec()))
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_rejects_invalid_signature_under_warn_policy() -> Result<()> {
+        let (bundle, unsigned_bin) =
+            build_empty_basket_bundle("dtn://alice/cli", "dtn://bob/dtnbasket", "req-bad-sig")?;
+        let signing_key = KeyMaterial {
+            raw: vec![0x11; 32],
+        };
+        let (_, signed_bin) = sign_bundle(&unsigned_bin, &signing_key, None)?;
+
+        // Configure keystore with a DIFFERENT key so verification yields VerifyResult::Invalid.
+        let mut keystore = KeyStore::empty();
+        keystore.add_key("*", &[0x22; 32]);
+        assert!(matches!(
+            verify_bundle(&signed_bin, &keystore),
+            VerifyResult::Invalid(_)
+        ));
+
+        let svc = BasketService::new(
+            Config::default(),
+            false,
+            keystore,
+            VerifyPolicy::Warn,
+            None,
+            None,
+            None,
+        )?;
+        let wrapper = BasketServiceWrapper(svc);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let local_eid: Eid = "dtn://bob/dtnbasket".parse()?;
+        wrapper
+            .on_register(&local_eid, Box::new(MockServiceSink { sent_tx: tx }))
+            .await;
+
+        let mut stream = Bytes::from(signed_bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                signed_bin.len() as u64,
+                &mut stream,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        // Invalid signature MUST be rejected even under VerifyPolicy::Warn.
+        let res = tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await;
+        assert!(
+            res.is_err(),
+            "Bundle with Invalid signature must not be processed under VerifyPolicy::Warn"
+        );
+
+        // Unsigned bundle IS still tolerated under VerifyPolicy::Warn.
+        let mut unsigned_stream = Bytes::from(unsigned_bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                unsigned_bin.len() as u64,
+                &mut unsigned_stream,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await?;
+        assert!(
+            delivered.is_some(),
+            "Unsigned bundle should be processed under VerifyPolicy::Warn"
+        );
+
+        Ok(())
+    }
 
     #[test]
     fn test_cbor_basket_request_roundtrip() {

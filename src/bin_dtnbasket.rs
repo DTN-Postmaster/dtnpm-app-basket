@@ -55,8 +55,8 @@ struct Args {
     #[arg(long = "verify-key-file")]
     verify_key_file: Option<String>,
 
-    /// Verification policy for received bundles (strict, warn, or ignore) (default = "warn")
-    #[arg(long = "verify-policy", default_value = "warn")]
+    /// Verification policy for received bundles (strict, warn, or ignore) (default = "strict")
+    #[arg(long = "verify-policy", default_value = "strict")]
     verify_policy: VerifyPolicy,
 
     /// Inline key material for response bundle signing (string or hex)
@@ -180,6 +180,13 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_verify_policy_is_strict() -> Result<()> {
+        let args = Args::try_parse_from(["dtnbasket"])?;
+        assert_eq!(args.verify_policy, VerifyPolicy::Strict);
+        Ok(())
+    }
 
     #[test]
     fn test_cli_parses_token_file_flag() -> Result<()> {
