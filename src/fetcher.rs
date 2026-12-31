@@ -947,16 +947,40 @@ pub fn perform_search(query: &str, config: &Config) -> Vec<(String, PathBuf)> {
     results
 }
 
-fn sha256_file_streaming(path: &Path) -> String {
-    let Ok(mut file) = open_regular_nofollow(path) else {
+fn sha256_file_streaming(
+    path: &Path,
+    max_item_size: u64,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> String {
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return String::new();
+    }
+    let Ok(file) = open_regular_nofollow(path) else {
         return String::new();
     };
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
+    };
+    if !metadata.is_file() || metadata.len() > max_item_size {
+        return String::new();
+    }
+    let mut limited = file.take(max_item_size.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
     loop {
-        match file.read(&mut buf) {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            return String::new();
+        }
+        match limited.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > max_item_size {
+                    return String::new();
+                }
+                hasher.update(&buf[..n]);
+            }
             Err(_) => return String::new(),
         }
     }
@@ -964,9 +988,17 @@ fn sha256_file_streaming(path: &Path) -> String {
 }
 
 /// Compile a `text/markdown` bibliographic index document for `LIST` / large `SEARCH` responses.
-pub fn compile_list_document(query: &str, results: &[(String, PathBuf)]) -> String {
+pub fn compile_list_document(
+    query: &str,
+    results: &[(String, PathBuf)],
+    max_item_size: u64,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> String {
     let mut doc = format!("# Bibliographic Index: {}\n\n", query);
     for (uri, path) in results {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
         let filename = path
             .file_name()
             .and_then(|f| f.to_str())
@@ -980,7 +1012,14 @@ pub fn compile_list_document(query: &str, results: &[(String, PathBuf)]) -> Stri
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let hash_hex = sha256_file_streaming(path);
+        let hash_hex = if metadata
+            .as_ref()
+            .is_some_and(|m| m.is_file() && m.len() <= max_item_size)
+        {
+            sha256_file_streaming(path, max_item_size, cancel_rx)
+        } else {
+            String::new()
+        };
         let mime = guess_mime_type(path);
 
         doc.push_str(&format!("### {}\n\n", filename));
@@ -1113,10 +1152,45 @@ mod tests {
         std::fs::write(&file1, b"pdf content").unwrap();
 
         let results = vec![("file:///path/guide.pdf".to_string(), file1)];
-        let doc = compile_list_document("guide", &results);
+        let doc = compile_list_document("guide", &results, 1024, None);
         assert!(doc.contains("# Bibliographic Index: guide"));
         assert!(doc.contains("Title**: guide.pdf"));
         assert!(doc.contains("MIME**: application/pdf"));
+    }
+
+    #[test]
+    fn test_compile_list_document_skips_oversized_file_and_honors_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let small = temp.path().join("small.bin");
+        let big = temp.path().join("big.bin");
+        let small_data = vec![0xAAu8; 32];
+        let big_data = vec![0xBBu8; 128];
+        std::fs::write(&small, &small_data).unwrap();
+        std::fs::write(&big, &big_data).unwrap();
+
+        let expected_small_hash = hex::encode(Sha256::digest(&small_data));
+        let expected_big_hash = hex::encode(Sha256::digest(&big_data));
+
+        let results = vec![
+            (format!("file://{}", small.display()), small.clone()),
+            (format!("file://{}", big.display()), big.clone()),
+        ];
+
+        let doc = compile_list_document("files", &results, 64, None);
+        assert!(doc.contains(&expected_small_hash));
+        assert!(
+            !doc.contains(&expected_big_hash),
+            "oversized file must not be hashed"
+        );
+        assert!(sha256_file_streaming(&big, 64, None).is_empty());
+        assert_eq!(sha256_file_streaming(&small, 32, None), expected_small_hash);
+        assert!(sha256_file_streaming(&small, 31, None).is_empty());
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let _ = tx.send(true);
+        let cancelled_doc = compile_list_document("files", &results, 1024, Some(&rx));
+        assert!(!cancelled_doc.contains("small.bin"));
+        assert!(!cancelled_doc.contains("big.bin"));
     }
 
     #[test]
@@ -1528,7 +1602,7 @@ mod tests {
         let fifo_err = read_file_bounded(&fifo, 1024).await;
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(matches!(fifo_err, Err(FetchError::Forbidden(_))));
-        assert!(sha256_file_streaming(&fifo).is_empty());
+        assert!(sha256_file_streaming(&fifo, 1024, None).is_empty());
         Ok(())
     }
 }

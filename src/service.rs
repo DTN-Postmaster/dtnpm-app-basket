@@ -721,11 +721,17 @@ impl BasketService {
         cumulative_bytes: &mut u64,
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<(Vec<ItemResponse>, Vec<OutboundRawBundle>)> {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
         let query_clone = item.uri.clone();
         let config_clone = self.config.clone();
         let search_results =
             tokio::task::spawn_blocking(move || perform_search(&query_clone, &config_clone))
                 .await?;
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
 
         let mut item_responses = Vec::new();
         let mut raw_bundles_to_send = Vec::new();
@@ -751,10 +757,20 @@ impl BasketService {
             }
             let query_clone = item.uri.clone();
             let results_clone = search_results.clone();
+            let max_item_size = self.config.limits.max_item_size;
+            let cancel_rx_clone = cancel_rx.clone();
             let markdown_doc = tokio::task::spawn_blocking(move || {
-                compile_list_document(&query_clone, &results_clone)
+                compile_list_document(
+                    &query_clone,
+                    &results_clone,
+                    max_item_size,
+                    Some(&cancel_rx_clone),
+                )
             })
             .await?;
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("Operation cancelled"));
+            }
 
             let (resp, raw_opt) = self.build_list_bundle_response(
                 item,
@@ -850,13 +866,19 @@ impl BasketService {
         item_idx: u64,
         default_lifetime: u64,
         cumulative_bytes: &mut u64,
-        _cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<(ItemResponse, Option<OutboundRawBundle>)> {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
         let query_clone = item.uri.clone();
         let config_clone = self.config.clone();
         let search_results =
             tokio::task::spawn_blocking(move || perform_search(&query_clone, &config_clone))
                 .await?;
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
 
         if search_results.is_empty() {
             return Ok((
@@ -872,10 +894,20 @@ impl BasketService {
 
         let query_clone = item.uri.clone();
         let results_clone = search_results.clone();
+        let max_item_size = self.config.limits.max_item_size;
+        let cancel_rx_clone = cancel_rx.clone();
         let markdown_doc = tokio::task::spawn_blocking(move || {
-            compile_list_document(&query_clone, &results_clone)
+            compile_list_document(
+                &query_clone,
+                &results_clone,
+                max_item_size,
+                Some(&cancel_rx_clone),
+            )
         })
         .await?;
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
 
         Ok(self.build_list_bundle_response(
             item,
@@ -1534,6 +1566,100 @@ mod tests {
             )
             .await;
         assert!(res.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handle_list_skips_hashing_files_exceeding_max_item_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let small_path = dir.path().join("small.txt");
+        let oversized_path = dir.path().join("oversized.txt");
+        let small_bytes = vec![b's'; 16];
+        let oversized_bytes = vec![b'L'; 8192];
+        std::fs::write(&small_path, &small_bytes)?;
+        std::fs::write(&oversized_path, &oversized_bytes)?;
+
+        let small_hash = hex::encode(sha256_digest(&small_bytes));
+        let oversized_hash = hex::encode(sha256_digest(&oversized_bytes));
+
+        let cfg = Config {
+            allowed_dirs: vec![dir.path().to_path_buf()],
+            limits: crate::config::LimitsConfig {
+                max_item_size: 4096,
+                max_bundle_size: 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let svc = BasketService::new(
+            cfg,
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+
+        let item = RequestItem {
+            op: 4,
+            uri: ".*\\.txt$".to_string(),
+            max_size: Some(4096),
+            accepted_formats: None,
+            have_hashes: None,
+            if_modified_since: None,
+            lifetime_override: None,
+        };
+        let mut cumulative = 0u64;
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let (resp, raw_opt) = svc
+            .handle_list(&item, 0, 3600, &mut cumulative, &mut rx)
+            .await?;
+
+        assert_eq!(resp.coap_status, coap_status::CONTENT);
+        let raw = raw_opt.ok_or_else(|| anyhow!("expected compiled index bundle"))?;
+        let doc = String::from_utf8(raw.bytes)?;
+        assert!(doc.contains(&small_hash), "small file should be hashed");
+        assert!(
+            !doc.contains(&oversized_hash),
+            "file exceeding max_item_size must not be hashed in compile_list_document"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handle_list_honors_cancel_signal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("doc.txt"), b"hello")?;
+        let cfg = Config {
+            allowed_dirs: vec![dir.path().to_path_buf()],
+            ..Default::default()
+        };
+        let svc = BasketService::new(
+            cfg,
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+        let item = RequestItem {
+            op: 4,
+            uri: "doc\\.txt".to_string(),
+            max_size: None,
+            accepted_formats: None,
+            have_hashes: None,
+            if_modified_since: None,
+            lifetime_override: None,
+        };
+        let mut cumulative = 0u64;
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let _ = tx.send(true);
+        let res = svc
+            .handle_list(&item, 0, 3600, &mut cumulative, &mut rx)
+            .await;
+        assert!(res.is_err(), "handle_list must abort when cancelled");
         Ok(())
     }
 }
