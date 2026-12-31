@@ -1,15 +1,16 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
 use dtnpm_core::basket::*;
-use dtnpm_core::{NoopSenderCla, normalize_eid, resolve_grpc_port};
+use dtnpm_core::secure_fs::{open_regular_nofollow, warn_if_permissive_mode};
+use dtnpm_core::{ExposeSecret, NoopSenderCla, SecretString, normalize_eid, resolve_grpc_port};
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpv7::builder::Builder;
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
 use hardy_bpv7::eid::Eid;
 use hardy_cbor::encode::{Encoder, Tagged, ToCbor};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Parser, Debug)]
@@ -73,7 +74,7 @@ struct Args {
 
     /// Inline key material for signing request bundle (string or hex)
     #[arg(long = "sign-key")]
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
 
     /// Path to file containing key material for signing request bundle
     #[arg(long = "sign-key-file")]
@@ -85,7 +86,7 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to file containing Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long = "token-file", env = "DTN_HDY_TOKEN_FILE")]
@@ -233,10 +234,16 @@ async fn main() -> Result<()> {
     }
 
     let resolved_token =
-        dtnpm_app_basket::resolve_auth_token(args.token.as_deref(), args.token_file.as_deref())?;
+        dtnpm_app_basket::resolve_auth_token(args.token, args.token_file.as_deref())?;
+    if let Some(ref sign_file) = args.sign_key_file {
+        let path = Path::new(sign_file);
+        let _ = open_regular_nofollow(path)
+            .with_context(|| format!("Failed to open signing key file '{}'", path.display()))?;
+        warn_if_permissive_mode(path, "Signing key file");
+    }
     let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
         &grpc_addr,
-        resolved_token.as_deref(),
+        resolved_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     )?;
     let sender_cla = Arc::new(NoopSenderCla::default());
@@ -365,7 +372,7 @@ async fn main() -> Result<()> {
     let (bundle, binbundle) = dtnpm_core::cli_security::maybe_sign_bundle(
         bundle,
         binbundle.into_vec(),
-        args.sign_key.as_deref(),
+        args.sign_key.as_ref().map(ExposeSecret::expose_secret),
         args.sign_key_file.as_deref(),
         args.security_source.as_deref(),
         args.verbose,
@@ -392,4 +399,42 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_args_debug_redacts_secrets_and_parses_token_file() -> Result<()> {
+        let token = "cli-secret-bearer-token-123";
+        let sign_key = "cli-secret-sign-key-456";
+        let args = Args::try_parse_from([
+            "dtnbasket-cli",
+            "--receiver",
+            "dtn://node2/dtnbasket",
+            "--get",
+            "https://example.com/",
+            "--token",
+            token,
+            "--sign-key",
+            sign_key,
+        ])?;
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains(token));
+        assert!(!dbg.contains(sign_key));
+        assert!(dbg.contains("REDACTED"));
+
+        let file_args = Args::try_parse_from([
+            "dtnbasket-cli",
+            "--receiver",
+            "dtn://node2/dtnbasket",
+            "--get",
+            "https://example.com/",
+            "--token-file",
+            "/tmp/tok",
+        ])?;
+        assert_eq!(file_args.token_file, Some(PathBuf::from("/tmp/tok")));
+        Ok(())
+    }
 }

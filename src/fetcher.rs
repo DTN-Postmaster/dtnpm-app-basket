@@ -3,11 +3,12 @@
 
 use crate::config::Config;
 use anyhow::Result;
+use dtnpm_core::bounded::{BoundedSet, BoundedVecDeque};
+use dtnpm_core::secure_fs::open_regular_nofollow;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -28,6 +29,8 @@ pub const GEMINI_HEADER_MAX_BYTES: u64 = 1027;
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Maximum number of results returned by `perform_search`.
 pub const MAX_SEARCH_RESULTS: usize = 100;
+/// Hard upper bound on directories visited or queued during a single `perform_search` traversal.
+pub const MAX_SEARCH_VISITED_DIRS: usize = 4096;
 
 /// Custom error type used by [`SafeDnsResolver`] so SSRF rejections are preserved in error chains.
 #[derive(Debug, Clone)]
@@ -614,14 +617,29 @@ pub fn check_file_path(path: &Path, allowed_dirs: &[PathBuf]) -> bool {
     resolve_safe_file_path(path, allowed_dirs).is_some()
 }
 
-/// Read a local regular file incrementally via `tokio::fs::File`, enforcing `max_size`.
+/// Read a local regular file incrementally via `open_regular_nofollow` + `tokio::fs::File`,
+/// enforcing `max_size` without following symlinks or blocking on FIFOs/device nodes.
 pub async fn read_file_bounded(
     path: &Path,
     max_size: u64,
 ) -> std::result::Result<Vec<u8>, FetchError> {
-    let mut file = tokio::fs::File::open(path)
+    let path_owned = path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || open_regular_nofollow(&path_owned))
         .await
-        .map_err(|e| FetchError::NotFound(e.to_string()))?;
+        .map_err(|e| FetchError::Other(e.to_string()))?
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied => {
+                FetchError::Forbidden(e.to_string())
+            }
+            std::io::ErrorKind::NotFound => FetchError::NotFound(e.to_string()),
+            _ if std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.file_type().is_symlink()) =>
+            {
+                FetchError::Forbidden(e.to_string())
+            }
+            _ => FetchError::NotFound(e.to_string()),
+        })?;
+    let mut file = tokio::fs::File::from_std(std_file);
     let metadata = file
         .metadata()
         .await
@@ -836,21 +854,29 @@ pub fn perform_search(query: &str, config: &Config) -> Vec<(String, PathBuf)> {
         }
     }
 
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut visited_dirs: BoundedSet<PathBuf> = BoundedSet::new(MAX_SEARCH_VISITED_DIRS);
+    let mut dirs_to_visit: BoundedVecDeque<(PathBuf, u32)> =
+        BoundedVecDeque::new(MAX_SEARCH_VISITED_DIRS);
     for dir in &config.allowed_dirs {
-        if results.len() >= MAX_SEARCH_RESULTS {
+        if results.len() >= MAX_SEARCH_RESULTS || visited_dirs.len() >= MAX_SEARCH_VISITED_DIRS {
             break;
         }
         let Ok(canon_root) = dir.canonicalize() else {
             continue;
         };
-        let mut dirs_to_visit = vec![(canon_root, 0)];
-        while let Some((current_dir, depth)) = dirs_to_visit.pop() {
+        dirs_to_visit.clear();
+        let _ = dirs_to_visit.push_back_or_drop((canon_root, 0));
+        while let Some((current_dir, depth)) = dirs_to_visit.pop_front() {
             if results.len() >= MAX_SEARCH_RESULTS {
                 break;
             }
-            if depth > config.max_search_depth || !visited_dirs.insert(current_dir.clone()) {
+            if depth > config.max_search_depth {
                 continue;
+            }
+            match visited_dirs.try_insert(current_dir.clone()) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
             }
             let Ok(read_dir) = std::fs::read_dir(&current_dir) else {
                 continue;
@@ -886,7 +912,7 @@ pub fn perform_search(query: &str, config: &Config) -> Vec<(String, PathBuf)> {
                     {
                         continue;
                     }
-                    dirs_to_visit.push((safe_path, depth + 1));
+                    let _ = dirs_to_visit.push_back_or_drop((safe_path, depth + 1));
                 } else if meta.is_file() {
                     let filename = safe_path.file_name().and_then(|f| f.to_str()).unwrap_or("");
                     if re.is_match(filename) {
@@ -904,7 +930,7 @@ pub fn perform_search(query: &str, config: &Config) -> Vec<(String, PathBuf)> {
 }
 
 fn sha256_file_streaming(path: &Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = open_regular_nofollow(path) else {
         return String::new();
     };
     let mut hasher = Sha256::new();
@@ -1440,5 +1466,29 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(gem_err, FetchError::Forbidden(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_read_file_bounded_rejects_fifo_and_symlink_without_blocking() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&real, b"hello")?;
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let link_err = read_file_bounded(&link, 1024).await;
+        assert!(matches!(link_err, Err(FetchError::Forbidden(_))));
+
+        let fifo = dir.path().join("named.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success());
+
+        let start = std::time::Instant::now();
+        let fifo_err = read_file_bounded(&fifo, 1024).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(matches!(fifo_err, Err(FetchError::Forbidden(_))));
+        assert!(sha256_file_streaming(&fifo).is_empty());
+        Ok(())
     }
 }

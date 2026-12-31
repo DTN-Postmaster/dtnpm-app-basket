@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use dtnpm_core::basket::*;
 use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, verify_bundle};
-use dtnpm_core::normalize_eid;
+use dtnpm_core::{ExposeSecret, SecretString, normalize_eid};
 use hardy_bpa::async_trait;
 use hardy_bpa::services::{Service as BpaService, ServiceSink};
 use hardy_bpv7::builder::Builder;
@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
 const SEARCH_RESULT_INLINE_LIMIT: usize = 50;
+/// Hard upper bound on concurrent in-flight Basket requests tracked in memory.
+pub const MAX_ACTIVE_TASKS: usize = 256;
 
 struct OutboundRawBundle {
     bytes: Vec<u8>,
@@ -157,7 +159,7 @@ pub struct BasketService {
     next_task_id: AtomicU64,
     keystore: KeyStore,
     policy: VerifyPolicy,
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
     sign_key_file: Option<String>,
     security_source: Option<String>,
 }
@@ -169,7 +171,7 @@ impl BasketService {
         verbose: bool,
         keystore: KeyStore,
         policy: VerifyPolicy,
-        sign_key: Option<String>,
+        sign_key: Option<SecretString>,
         sign_key_file: Option<String>,
         security_source: Option<String>,
     ) -> Result<Arc<Self>> {
@@ -283,6 +285,13 @@ impl BasketService {
                 .active_tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let total_active: usize = active.values().map(Vec::len).sum();
+            if total_active >= MAX_ACTIVE_TASKS {
+                return Err(anyhow!(
+                    "Concurrent Basket request limit ({MAX_ACTIVE_TASKS}) reached; dropping request {}",
+                    request.req_id
+                ));
+            }
             active
                 .entry(request.req_id.clone())
                 .or_default()
@@ -504,7 +513,7 @@ impl BasketService {
         dtnpm_core::cli_security::maybe_sign_bundle(
             bundle.clone(),
             binbundle,
-            self.sign_key.as_deref(),
+            self.sign_key.as_ref().map(ExposeSecret::expose_secret),
             self.sign_key_file.as_deref(),
             self.security_source.as_deref(),
             self.verbose,
@@ -1203,5 +1212,59 @@ mod tests {
         assert_eq!(resp2.coap_status, coap_status::REQUEST_ENTITY_TOO_LARGE);
         assert!(bundle2.is_none());
         assert_eq!(cumulative, 600);
+    }
+
+    #[tokio::test]
+    async fn test_process_request_enforces_max_active_tasks_cap() -> Result<()> {
+        let svc = BasketService::new(
+            Config::default(),
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+
+        {
+            let mut active = svc
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for i in 0..MAX_ACTIVE_TASKS {
+                let (tx, _rx) = tokio::sync::watch::channel(false);
+                active.insert(
+                    format!("req-fill-{i}"),
+                    vec![ActiveTask {
+                        instance_id: (i as u64) + 1,
+                        owner_node: None,
+                        cancel_tx: tx,
+                    }],
+                );
+            }
+        }
+
+        let req = BasketRequest {
+            experiment_tag: None,
+            version: 1,
+            req_id: "req-overflow".to_string(),
+            reply_to: None,
+            default_lifetime: Some(60),
+            items: Vec::new(),
+        };
+        let mut encoder = Encoder::new();
+        Tagged::<44444, _>(&req).to_cbor(&mut encoder);
+        let payload = encoder.build();
+
+        let src: Eid = "dtn://alice/cli".parse()?;
+        let res = svc
+            .process_request(
+                src,
+                payload,
+                dtnpm_core::mesh_blocks::ReplyRoutingPlan::default(),
+            )
+            .await;
+        assert!(res.is_err());
+        Ok(())
     }
 }
