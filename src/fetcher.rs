@@ -23,6 +23,8 @@ use tokio::net::TcpStream;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Overall request timeout for outbound HTTP(S) and Gemini requests.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum Gemini request URL length in octets (excluding CRLF) per the Gemini specification.
+pub const GEMINI_URL_MAX_BYTES: usize = 1024;
 /// Maximum Gemini response status header length including CRLF (`2 + 1 + 1024 = 1027` bytes).
 pub const GEMINI_HEADER_MAX_BYTES: u64 = 1027;
 /// Maximum compiled regex size (1 MiB) in `SEARCH` / `LIST`.
@@ -397,9 +399,25 @@ pub fn parse_gemini_url(url: &str) -> Result<(String, u16, String)> {
     if !trimmed.starts_with("gemini://") {
         return Err(anyhow::anyhow!("URL does not start with gemini://"));
     }
+    if trimmed.len() > GEMINI_URL_MAX_BYTES {
+        return Err(anyhow::anyhow!(
+            "Gemini URL exceeds maximum length of {GEMINI_URL_MAX_BYTES} bytes"
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(anyhow::anyhow!(
+            "Gemini URL must not contain control characters"
+        ));
+    }
     let parsed = reqwest::Url::parse(trimmed)?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(anyhow::anyhow!("Gemini URL must not contain userinfo"));
+    }
+    let canonical = parsed.as_str();
+    if canonical.len() > GEMINI_URL_MAX_BYTES {
+        return Err(anyhow::anyhow!(
+            "Canonical Gemini URL exceeds maximum length of {GEMINI_URL_MAX_BYTES} bytes"
+        ));
     }
     let host = parsed
         .host_str()
@@ -407,7 +425,7 @@ pub fn parse_gemini_url(url: &str) -> Result<(String, u16, String)> {
         .ok_or_else(|| anyhow::anyhow!("Gemini URL is missing a host"))?;
     let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
     let port = parsed.port().unwrap_or(1965);
-    Ok((host_unbracketed.to_string(), port, trimmed.to_string()))
+    Ok((host_unbracketed.to_string(), port, canonical.to_string()))
 }
 
 /// Read an async byte stream incrementally, aborting immediately if size exceeds `max_size`.
@@ -1005,6 +1023,28 @@ mod tests {
         assert_eq!(port, 1967);
 
         assert!(parse_gemini_url("gemini:///no-host").is_err());
+    }
+
+    #[test]
+    fn test_parse_gemini_url_rejects_control_chars_and_oversized() {
+        assert!(parse_gemini_url("gemini://example.com/a\r\nb").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\nb").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\tb").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\0b").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\x7fb").is_err());
+
+        let prefix = "gemini://example.com/";
+        let exact = format!("{prefix}{}", "a".repeat(1024 - prefix.len()));
+        assert_eq!(exact.len(), 1024);
+        assert!(parse_gemini_url(&exact).is_ok());
+
+        let too_long = format!("{prefix}{}", "a".repeat(1025 - prefix.len()));
+        assert_eq!(too_long.len(), 1025);
+        assert!(parse_gemini_url(&too_long).is_err());
+
+        // Returned URL must be the canonicalized form from Url::parse, not raw input.
+        let (_, _, canonical) = parse_gemini_url("gemini://example.com/a b").unwrap();
+        assert_eq!(canonical, "gemini://example.com/a%20b");
     }
 
     #[test]
