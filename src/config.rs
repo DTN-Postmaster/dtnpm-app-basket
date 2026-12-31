@@ -8,6 +8,10 @@ use std::path::PathBuf;
 pub const DEFAULT_MAX_ITEM_SIZE: u64 = 50 * 1024 * 1024;
 /// Default maximum cumulative bytes fetched across all items in a single basket request (100 MiB).
 pub const DEFAULT_MAX_BUNDLE_SIZE: u64 = 100 * 1024 * 1024;
+/// Default maximum size (in octets) allowed for an inbound Basket request bundle (1 MiB).
+pub const MAX_INBOUND_REQUEST_BYTES: u64 = 1024 * 1024;
+/// Default hard upper bound on concurrent in-flight Basket request tasks.
+pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 256;
 
 /// Security policy configuration for `dtnbasket`.
 ///
@@ -32,6 +36,12 @@ pub struct LimitsConfig {
     /// Maximum cumulative octets fetched across all items in a single basket request.
     #[serde(default = "default_max_bundle_size")]
     pub max_bundle_size: u64,
+    /// Maximum size in octets allowed for an inbound Basket request bundle.
+    #[serde(default = "default_max_inbound_bytes")]
+    pub max_inbound_bytes: u64,
+    /// Maximum number of concurrent in-flight Basket request tasks.
+    #[serde(default = "default_max_active_tasks")]
+    pub max_active_tasks: usize,
 }
 
 impl Default for LimitsConfig {
@@ -39,6 +49,8 @@ impl Default for LimitsConfig {
         Self {
             max_item_size: default_max_item_size(),
             max_bundle_size: default_max_bundle_size(),
+            max_inbound_bytes: default_max_inbound_bytes(),
+            max_active_tasks: default_max_active_tasks(),
         }
     }
 }
@@ -105,6 +117,14 @@ fn default_max_item_size() -> u64 {
 
 fn default_max_bundle_size() -> u64 {
     DEFAULT_MAX_BUNDLE_SIZE
+}
+
+fn default_max_inbound_bytes() -> u64 {
+    MAX_INBOUND_REQUEST_BYTES
+}
+
+fn default_max_active_tasks() -> usize {
+    DEFAULT_MAX_ACTIVE_TASKS
 }
 
 /// Load `dtnbasket` configuration from an explicit path, `DTNBASKET_CONFIG`, or standard locations.
@@ -231,6 +251,8 @@ mod tests {
         assert!(!config.security.allow_third_party_reply_to);
         assert_eq!(config.limits.max_item_size, DEFAULT_MAX_ITEM_SIZE);
         assert_eq!(config.limits.max_bundle_size, DEFAULT_MAX_BUNDLE_SIZE);
+        assert_eq!(config.limits.max_inbound_bytes, MAX_INBOUND_REQUEST_BYTES);
+        assert_eq!(config.limits.max_active_tasks, DEFAULT_MAX_ACTIVE_TASKS);
 
         let opt_in_toml = r#"
             [security]
@@ -240,11 +262,15 @@ mod tests {
             [limits]
             max_item_size = 1024
             max_bundle_size = 4096
+            max_inbound_bytes = 2048
+            max_active_tasks = 16
         "#;
         let opt_in: Config = toml::from_str(opt_in_toml).unwrap();
         assert!(opt_in.security.allow_private_ips);
         assert!(opt_in.security.allow_third_party_reply_to);
         assert_eq!(opt_in.limits.max_item_size, 1024);
         assert_eq!(opt_in.limits.max_bundle_size, 4096);
+        assert_eq!(opt_in.limits.max_inbound_bytes, 2048);
+        assert_eq!(opt_in.limits.max_active_tasks, 16);
     }
 }

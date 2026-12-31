@@ -22,11 +22,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 const SEARCH_RESULT_INLINE_LIMIT: usize = 50;
-/// Hard upper bound on concurrent in-flight Basket requests tracked in memory.
-pub const MAX_ACTIVE_TASKS: usize = 256;
 
 struct OutboundRawBundle {
     bytes: Vec<u8>,
@@ -156,6 +154,7 @@ pub struct BasketService {
     client: reqwest::Client,
     tls_connector: tokio_rustls::TlsConnector,
     active_tasks: Arc<Mutex<HashMap<String, Vec<ActiveTask>>>>,
+    task_semaphore: Arc<Semaphore>,
     next_task_id: AtomicU64,
     keystore: KeyStore,
     policy: VerifyPolicy,
@@ -177,6 +176,7 @@ impl BasketService {
     ) -> Result<Arc<Self>> {
         let client = build_http_client(config.insecure_tls, config.security.allow_private_ips)?;
         let tls_connector = build_tls_connector(config.insecure_tls)?;
+        let task_semaphore = Arc::new(Semaphore::new(config.limits.max_active_tasks));
 
         Ok(Arc::new(Self {
             local_eid: OnceCell::new(),
@@ -186,6 +186,7 @@ impl BasketService {
             client,
             tls_connector,
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            task_semaphore,
             next_task_id: AtomicU64::new(1),
             keystore,
             policy,
@@ -286,9 +287,10 @@ impl BasketService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let total_active: usize = active.values().map(Vec::len).sum();
-            if total_active >= MAX_ACTIVE_TASKS {
+            let max_active = self.config.limits.max_active_tasks;
+            if total_active >= max_active {
                 return Err(anyhow!(
-                    "Concurrent Basket request limit ({MAX_ACTIVE_TASKS}) reached; dropping request {}",
+                    "Concurrent Basket request limit ({max_active}) reached; dropping request {}",
                     request.req_id
                 ));
             }
@@ -932,6 +934,13 @@ impl BpaService for BasketServiceWrapper {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        let max_inbound_bytes = self.0.config.limits.max_inbound_bytes;
+        if total_len > max_inbound_bytes {
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: max_inbound_bytes,
+            });
+        }
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
         let (source, payload, reply_routing) = match hardy_bpv7::parse::parse(data.clone()) {
             Ok(parsed) => {
@@ -998,8 +1007,20 @@ impl BpaService for BasketServiceWrapper {
             }
         }
 
+        let permit = match Arc::clone(&self.0.task_semaphore).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                eprintln!(
+                    "WARNING: Concurrent Basket request limit ({}) reached; dropping request from {}",
+                    self.0.config.limits.max_active_tasks, source
+                );
+                return Ok(());
+            }
+        };
+
         let service = self.0.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = service
                 .process_request(source, payload, reply_routing)
                 .await
@@ -1027,6 +1048,7 @@ impl BpaService for BasketServiceWrapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{DEFAULT_MAX_ACTIVE_TASKS, MAX_INBOUND_REQUEST_BYTES};
     use dtnpm_core::cli_security::{KeyMaterial, KeyStore, VerifyPolicy, sign_bundle};
     use hardy_cbor::decode::FromCbor;
     use hardy_cbor::encode::{Encoder, Tagged, ToCbor};
@@ -1164,6 +1186,121 @@ mod tests {
         Ok(())
     }
 
+    struct PanicStream;
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for PanicStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            panic!("stream must not be read when total_len exceeds max_inbound_bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_rejects_oversized_total_len_before_buffering() -> Result<()> {
+        let svc = BasketService::new(
+            Config::default(),
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+        let wrapper = BasketServiceWrapper(svc);
+        let mut panic_stream = PanicStream;
+        let oversized_len = MAX_INBOUND_REQUEST_BYTES + 1;
+
+        let res = wrapper
+            .on_deliver(
+                &hardy_bpv7::bundle::Id::default(),
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                oversized_len,
+                &mut panic_stream,
+            )
+            .await;
+
+        assert!(
+            matches!(
+                res,
+                Err(hardy_bpa::services::Error::PayloadTooLarge { size, max })
+                    if size == oversized_len && max == MAX_INBOUND_REQUEST_BYTES
+            ),
+            "expected Err(PayloadTooLarge), got {res:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_enforces_task_semaphore_before_spawn() -> Result<()> {
+        let cfg = Config {
+            limits: crate::config::LimitsConfig {
+                max_active_tasks: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let svc = BasketService::new(
+            cfg,
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+        let wrapper = BasketServiceWrapper(svc.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let local_eid: Eid = "dtn://bob/dtnbasket".parse()?;
+        wrapper
+            .on_register(&local_eid, Box::new(MockServiceSink { sent_tx: tx }))
+            .await;
+
+        // Exhaust the single permit so on_deliver cannot spawn a new task.
+        let held_permit = Arc::clone(&svc.task_semaphore)
+            .try_acquire_owned()
+            .map_err(|e| anyhow!("expected permit: {e}"))?;
+
+        let (bundle, bin) =
+            build_empty_basket_bundle("dtn://alice/cli", "dtn://bob/dtnbasket", "req-sem-1")?;
+        let mut stream = Bytes::from(bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                bin.len() as u64,
+                &mut stream,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv())
+                .await
+                .is_err(),
+            "on_deliver must not spawn when task semaphore is exhausted"
+        );
+
+        // Once the permit is released, a subsequent request is processed normally.
+        drop(held_permit);
+        let mut stream2 = Bytes::from(bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                bin.len() as u64,
+                &mut stream2,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await?;
+        assert!(delivered.is_some());
+        Ok(())
+    }
+
     #[test]
     fn test_cbor_basket_request_roundtrip() {
         let req = BasketRequest {
@@ -1290,6 +1427,7 @@ mod tests {
             limits: crate::config::LimitsConfig {
                 max_item_size: 700,
                 max_bundle_size: 1000,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1362,7 +1500,7 @@ mod tests {
                 .active_tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for i in 0..MAX_ACTIVE_TASKS {
+            for i in 0..DEFAULT_MAX_ACTIVE_TASKS {
                 let (tx, _rx) = tokio::sync::watch::channel(false);
                 active.insert(
                     format!("req-fill-{i}"),
