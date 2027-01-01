@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use dtnpm_core::basket::*;
 use dtnpm_core::cli_security::{KeyStore, VerifyPolicy, VerifyResult, verify_bundle};
-use dtnpm_core::normalize_eid;
+use dtnpm_core::{ExposeSecret, SecretString, normalize_eid};
 use hardy_bpa::async_trait;
 use hardy_bpa::services::{Service as BpaService, ServiceSink};
 use hardy_bpv7::builder::Builder;
@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 const SEARCH_RESULT_INLINE_LIMIT: usize = 50;
 
@@ -154,10 +154,11 @@ pub struct BasketService {
     client: reqwest::Client,
     tls_connector: tokio_rustls::TlsConnector,
     active_tasks: Arc<Mutex<HashMap<String, Vec<ActiveTask>>>>,
+    task_semaphore: Arc<Semaphore>,
     next_task_id: AtomicU64,
     keystore: KeyStore,
     policy: VerifyPolicy,
-    sign_key: Option<String>,
+    sign_key: Option<SecretString>,
     sign_key_file: Option<String>,
     security_source: Option<String>,
 }
@@ -169,12 +170,13 @@ impl BasketService {
         verbose: bool,
         keystore: KeyStore,
         policy: VerifyPolicy,
-        sign_key: Option<String>,
+        sign_key: Option<SecretString>,
         sign_key_file: Option<String>,
         security_source: Option<String>,
     ) -> Result<Arc<Self>> {
         let client = build_http_client(config.insecure_tls, config.security.allow_private_ips)?;
         let tls_connector = build_tls_connector(config.insecure_tls)?;
+        let task_semaphore = Arc::new(Semaphore::new(config.limits.max_active_tasks));
 
         Ok(Arc::new(Self {
             local_eid: OnceCell::new(),
@@ -184,6 +186,7 @@ impl BasketService {
             client,
             tls_connector,
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            task_semaphore,
             next_task_id: AtomicU64::new(1),
             keystore,
             policy,
@@ -283,6 +286,14 @@ impl BasketService {
                 .active_tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let total_active: usize = active.values().map(Vec::len).sum();
+            let max_active = self.config.limits.max_active_tasks;
+            if total_active >= max_active {
+                return Err(anyhow!(
+                    "Concurrent Basket request limit ({max_active}) reached; dropping request {}",
+                    request.req_id
+                ));
+            }
             active
                 .entry(request.req_id.clone())
                 .or_default()
@@ -504,7 +515,7 @@ impl BasketService {
         dtnpm_core::cli_security::maybe_sign_bundle(
             bundle.clone(),
             binbundle,
-            self.sign_key.as_deref(),
+            self.sign_key.as_ref().map(ExposeSecret::expose_secret),
             self.sign_key_file.as_deref(),
             self.security_source.as_deref(),
             self.verbose,
@@ -710,11 +721,17 @@ impl BasketService {
         cumulative_bytes: &mut u64,
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<(Vec<ItemResponse>, Vec<OutboundRawBundle>)> {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
         let query_clone = item.uri.clone();
         let config_clone = self.config.clone();
         let search_results =
             tokio::task::spawn_blocking(move || perform_search(&query_clone, &config_clone))
                 .await?;
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
 
         let mut item_responses = Vec::new();
         let mut raw_bundles_to_send = Vec::new();
@@ -740,10 +757,20 @@ impl BasketService {
             }
             let query_clone = item.uri.clone();
             let results_clone = search_results.clone();
+            let max_item_size = self.config.limits.max_item_size;
+            let cancel_rx_clone = cancel_rx.clone();
             let markdown_doc = tokio::task::spawn_blocking(move || {
-                compile_list_document(&query_clone, &results_clone)
+                compile_list_document(
+                    &query_clone,
+                    &results_clone,
+                    max_item_size,
+                    Some(&cancel_rx_clone),
+                )
             })
             .await?;
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("Operation cancelled"));
+            }
 
             let (resp, raw_opt) = self.build_list_bundle_response(
                 item,
@@ -839,13 +866,19 @@ impl BasketService {
         item_idx: u64,
         default_lifetime: u64,
         cumulative_bytes: &mut u64,
-        _cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<(ItemResponse, Option<OutboundRawBundle>)> {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
         let query_clone = item.uri.clone();
         let config_clone = self.config.clone();
         let search_results =
             tokio::task::spawn_blocking(move || perform_search(&query_clone, &config_clone))
                 .await?;
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
 
         if search_results.is_empty() {
             return Ok((
@@ -861,10 +894,20 @@ impl BasketService {
 
         let query_clone = item.uri.clone();
         let results_clone = search_results.clone();
+        let max_item_size = self.config.limits.max_item_size;
+        let cancel_rx_clone = cancel_rx.clone();
         let markdown_doc = tokio::task::spawn_blocking(move || {
-            compile_list_document(&query_clone, &results_clone)
+            compile_list_document(
+                &query_clone,
+                &results_clone,
+                max_item_size,
+                Some(&cancel_rx_clone),
+            )
         })
         .await?;
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Operation cancelled"));
+        }
 
         Ok(self.build_list_bundle_response(
             item,
@@ -923,6 +966,13 @@ impl BpaService for BasketServiceWrapper {
         total_len: u64,
         stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
     ) -> hardy_bpa::services::Result<()> {
+        let max_inbound_bytes = self.0.config.limits.max_inbound_bytes;
+        if total_len > max_inbound_bytes {
+            return Err(hardy_bpa::services::Error::PayloadTooLarge {
+                size: total_len,
+                max: max_inbound_bytes,
+            });
+        }
         let data = hardy_bpa::stream::buffer_stream(stream, total_len).await?;
         let (source, payload, reply_routing) = match hardy_bpv7::parse::parse(data.clone()) {
             Ok(parsed) => {
@@ -967,15 +1017,10 @@ impl BpaService for BasketServiceWrapper {
                 }
                 VerifyResult::Invalid(reason) => {
                     eprintln!(
-                        "WARNING: Signature verification failed for {}: {}",
+                        "WARNING: Signature verification failed for {}: {}. Dropping basket request bundle.",
                         source, reason
                     );
-                    if self.0.policy == VerifyPolicy::Strict {
-                        eprintln!(
-                            "Basket request bundle dropped due to strict verification policy."
-                        );
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 VerifyResult::Unsigned => {
                     if self.0.policy == VerifyPolicy::Strict {
@@ -984,15 +1029,30 @@ impl BpaService for BasketServiceWrapper {
                             source
                         );
                         return Ok(());
-                    } else if self.0.verbose {
-                        eprintln!("Received unsigned basket request bundle from {}", source);
+                    } else {
+                        eprintln!(
+                            "WARNING: Received unsigned basket request bundle from {} (allowed under warn policy).",
+                            source
+                        );
                     }
                 }
             }
         }
 
+        let permit = match Arc::clone(&self.0.task_semaphore).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                eprintln!(
+                    "WARNING: Concurrent Basket request limit ({}) reached; dropping request from {}",
+                    self.0.config.limits.max_active_tasks, source
+                );
+                return Ok(());
+            }
+        };
+
         let service = self.0.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = service
                 .process_request(source, payload, reply_routing)
                 .await
@@ -1020,9 +1080,258 @@ impl BpaService for BasketServiceWrapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+    use crate::config::{DEFAULT_MAX_ACTIVE_TASKS, MAX_INBOUND_REQUEST_BYTES};
+    use dtnpm_core::cli_security::{KeyMaterial, KeyStore, VerifyPolicy, sign_bundle};
     use hardy_cbor::decode::FromCbor;
     use hardy_cbor::encode::{Encoder, Tagged, ToCbor};
+    use tokio::sync::mpsc;
+
+    struct MockServiceSink {
+        sent_tx: mpsc::UnboundedSender<Bytes>,
+    }
+
+    #[async_trait]
+    impl ServiceSink for MockServiceSink {
+        async fn unregister(&self) {}
+
+        async fn send(
+            &self,
+            stream: &mut dyn hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment>,
+        ) -> hardy_bpa::services::Result<hardy_bpv7::bundle::Id> {
+            let bytes = hardy_bpa::stream::concat_stream(stream, 1024 * 1024)
+                .await
+                .map_err(|e| match e {
+                    hardy_bpa::stream::ConcatError::Cancelled => {
+                        hardy_bpa::services::Error::StreamCancelled
+                    }
+                    hardy_bpa::stream::ConcatError::TooLarge { size, max } => {
+                        hardy_bpa::services::Error::PayloadTooLarge {
+                            size: size as u64,
+                            max: max as u64,
+                        }
+                    }
+                })?;
+            let id = hardy_bpv7::parse::parse(bytes.clone())
+                .map(|p| p.bundle.primary.id)
+                .unwrap_or_default();
+            let _ = self.sent_tx.send(bytes);
+            Ok(id)
+        }
+    }
+
+    fn build_empty_basket_bundle(
+        source: &str,
+        dest: &str,
+        req_id: &str,
+    ) -> Result<(hardy_bpv7::bundle::Bundle, Vec<u8>)> {
+        let req = BasketRequest {
+            experiment_tag: None,
+            version: 1,
+            req_id: req_id.to_string(),
+            reply_to: None,
+            default_lifetime: Some(60),
+            items: Vec::new(),
+        };
+        let mut encoder = Encoder::new();
+        Tagged::<44444, _>(&req).to_cbor(&mut encoder);
+        let payload = encoder.build();
+
+        let src_eid: Eid = source.parse()?;
+        let dst_eid: Eid = dest.parse()?;
+        let (bundle, bin) = Builder::new(src_eid, dst_eid)
+            .with_payload(payload.into())
+            .with_lifetime(std::time::Duration::from_secs(60))
+            .build(CreationTimestamp::now())
+            .map_err(|e| anyhow!("build failed: {e}"))?;
+        Ok((bundle, bin.into_vec()))
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_rejects_invalid_signature_under_warn_policy() -> Result<()> {
+        let (bundle, unsigned_bin) =
+            build_empty_basket_bundle("dtn://alice/cli", "dtn://bob/dtnbasket", "req-bad-sig")?;
+        let signing_key = KeyMaterial {
+            raw: vec![0x11; 32],
+        };
+        let (_, signed_bin) = sign_bundle(&unsigned_bin, &signing_key, None)?;
+
+        // Configure keystore with a DIFFERENT key so verification yields VerifyResult::Invalid.
+        let mut keystore = KeyStore::empty();
+        keystore.add_key("*", &[0x22; 32]);
+        assert!(matches!(
+            verify_bundle(&signed_bin, &keystore),
+            VerifyResult::Invalid(_)
+        ));
+
+        let svc = BasketService::new(
+            Config::default(),
+            false,
+            keystore,
+            VerifyPolicy::Warn,
+            None,
+            None,
+            None,
+        )?;
+        let wrapper = BasketServiceWrapper(svc);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let local_eid: Eid = "dtn://bob/dtnbasket".parse()?;
+        wrapper
+            .on_register(&local_eid, Box::new(MockServiceSink { sent_tx: tx }))
+            .await;
+
+        let mut stream = Bytes::from(signed_bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                signed_bin.len() as u64,
+                &mut stream,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        // Invalid signature MUST be rejected even under VerifyPolicy::Warn.
+        let res = tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await;
+        assert!(
+            res.is_err(),
+            "Bundle with Invalid signature must not be processed under VerifyPolicy::Warn"
+        );
+
+        // Unsigned bundle IS still tolerated under VerifyPolicy::Warn.
+        let mut unsigned_stream = Bytes::from(unsigned_bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                unsigned_bin.len() as u64,
+                &mut unsigned_stream,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await?;
+        assert!(
+            delivered.is_some(),
+            "Unsigned bundle should be processed under VerifyPolicy::Warn"
+        );
+
+        Ok(())
+    }
+
+    struct PanicStream;
+
+    #[async_trait]
+    impl hardy_bpa::stream::Receiver<hardy_bpa::stream::Segment> for PanicStream {
+        async fn recv(
+            &mut self,
+        ) -> core::result::Result<hardy_bpa::stream::Segment, hardy_bpa::stream::RecvError>
+        {
+            panic!("stream must not be read when total_len exceeds max_inbound_bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_rejects_oversized_total_len_before_buffering() -> Result<()> {
+        let svc = BasketService::new(
+            Config::default(),
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+        let wrapper = BasketServiceWrapper(svc);
+        let mut panic_stream = PanicStream;
+        let oversized_len = MAX_INBOUND_REQUEST_BYTES + 1;
+
+        let res = wrapper
+            .on_deliver(
+                &hardy_bpv7::bundle::Id::default(),
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                oversized_len,
+                &mut panic_stream,
+            )
+            .await;
+
+        assert!(
+            matches!(
+                res,
+                Err(hardy_bpa::services::Error::PayloadTooLarge { size, max })
+                    if size == oversized_len && max == MAX_INBOUND_REQUEST_BYTES
+            ),
+            "expected Err(PayloadTooLarge), got {res:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_on_deliver_enforces_task_semaphore_before_spawn() -> Result<()> {
+        let cfg = Config {
+            limits: crate::config::LimitsConfig {
+                max_active_tasks: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let svc = BasketService::new(
+            cfg,
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+        let wrapper = BasketServiceWrapper(svc.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let local_eid: Eid = "dtn://bob/dtnbasket".parse()?;
+        wrapper
+            .on_register(&local_eid, Box::new(MockServiceSink { sent_tx: tx }))
+            .await;
+
+        // Exhaust the single permit so on_deliver cannot spawn a new task.
+        let held_permit = Arc::clone(&svc.task_semaphore)
+            .try_acquire_owned()
+            .map_err(|e| anyhow!("expected permit: {e}"))?;
+
+        let (bundle, bin) =
+            build_empty_basket_bundle("dtn://alice/cli", "dtn://bob/dtnbasket", "req-sem-1")?;
+        let mut stream = Bytes::from(bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                bin.len() as u64,
+                &mut stream,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv())
+                .await
+                .is_err(),
+            "on_deliver must not spawn when task semaphore is exhausted"
+        );
+
+        // Once the permit is released, a subsequent request is processed normally.
+        drop(held_permit);
+        let mut stream2 = Bytes::from(bin.clone());
+        wrapper
+            .on_deliver(
+                &bundle.primary.id,
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(60),
+                bin.len() as u64,
+                &mut stream2,
+            )
+            .await
+            .map_err(|e| anyhow!("on_deliver failed: {e}"))?;
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await?;
+        assert!(delivered.is_some());
+        Ok(())
+    }
 
     #[test]
     fn test_cbor_basket_request_roundtrip() {
@@ -1150,6 +1459,7 @@ mod tests {
             limits: crate::config::LimitsConfig {
                 max_item_size: 700,
                 max_bundle_size: 1000,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1203,5 +1513,153 @@ mod tests {
         assert_eq!(resp2.coap_status, coap_status::REQUEST_ENTITY_TOO_LARGE);
         assert!(bundle2.is_none());
         assert_eq!(cumulative, 600);
+    }
+
+    #[tokio::test]
+    async fn test_process_request_enforces_max_active_tasks_cap() -> Result<()> {
+        let svc = BasketService::new(
+            Config::default(),
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+
+        {
+            let mut active = svc
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for i in 0..DEFAULT_MAX_ACTIVE_TASKS {
+                let (tx, _rx) = tokio::sync::watch::channel(false);
+                active.insert(
+                    format!("req-fill-{i}"),
+                    vec![ActiveTask {
+                        instance_id: (i as u64) + 1,
+                        owner_node: None,
+                        cancel_tx: tx,
+                    }],
+                );
+            }
+        }
+
+        let req = BasketRequest {
+            experiment_tag: None,
+            version: 1,
+            req_id: "req-overflow".to_string(),
+            reply_to: None,
+            default_lifetime: Some(60),
+            items: Vec::new(),
+        };
+        let mut encoder = Encoder::new();
+        Tagged::<44444, _>(&req).to_cbor(&mut encoder);
+        let payload = encoder.build();
+
+        let src: Eid = "dtn://alice/cli".parse()?;
+        let res = svc
+            .process_request(
+                src,
+                payload,
+                dtnpm_core::mesh_blocks::ReplyRoutingPlan::default(),
+            )
+            .await;
+        assert!(res.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handle_list_skips_hashing_files_exceeding_max_item_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let small_path = dir.path().join("small.txt");
+        let oversized_path = dir.path().join("oversized.txt");
+        let small_bytes = vec![b's'; 16];
+        let oversized_bytes = vec![b'L'; 8192];
+        std::fs::write(&small_path, &small_bytes)?;
+        std::fs::write(&oversized_path, &oversized_bytes)?;
+
+        let small_hash = hex::encode(sha256_digest(&small_bytes));
+        let oversized_hash = hex::encode(sha256_digest(&oversized_bytes));
+
+        let cfg = Config {
+            allowed_dirs: vec![dir.path().to_path_buf()],
+            limits: crate::config::LimitsConfig {
+                max_item_size: 4096,
+                max_bundle_size: 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let svc = BasketService::new(
+            cfg,
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+
+        let item = RequestItem {
+            op: 4,
+            uri: ".*\\.txt$".to_string(),
+            max_size: Some(4096),
+            accepted_formats: None,
+            have_hashes: None,
+            if_modified_since: None,
+            lifetime_override: None,
+        };
+        let mut cumulative = 0u64;
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let (resp, raw_opt) = svc
+            .handle_list(&item, 0, 3600, &mut cumulative, &mut rx)
+            .await?;
+
+        assert_eq!(resp.coap_status, coap_status::CONTENT);
+        let raw = raw_opt.ok_or_else(|| anyhow!("expected compiled index bundle"))?;
+        let doc = String::from_utf8(raw.bytes)?;
+        assert!(doc.contains(&small_hash), "small file should be hashed");
+        assert!(
+            !doc.contains(&oversized_hash),
+            "file exceeding max_item_size must not be hashed in compile_list_document"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_handle_list_honors_cancel_signal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("doc.txt"), b"hello")?;
+        let cfg = Config {
+            allowed_dirs: vec![dir.path().to_path_buf()],
+            ..Default::default()
+        };
+        let svc = BasketService::new(
+            cfg,
+            false,
+            KeyStore::empty(),
+            VerifyPolicy::Ignore,
+            None,
+            None,
+            None,
+        )?;
+        let item = RequestItem {
+            op: 4,
+            uri: "doc\\.txt".to_string(),
+            max_size: None,
+            accepted_formats: None,
+            have_hashes: None,
+            if_modified_since: None,
+            lifetime_override: None,
+        };
+        let mut cumulative = 0u64;
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let _ = tx.send(true);
+        let res = svc
+            .handle_list(&item, 0, 3600, &mut cumulative, &mut rx)
+            .await;
+        assert!(res.is_err(), "handle_list must abort when cancelled");
+        Ok(())
     }
 }

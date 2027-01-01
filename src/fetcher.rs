@@ -3,11 +3,12 @@
 
 use crate::config::Config;
 use anyhow::Result;
+use dtnpm_core::bounded::{BoundedSet, BoundedVecDeque};
+use dtnpm_core::secure_fs::open_regular_nofollow;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::ffi::OsString;
 use std::io::Read as _;
@@ -22,12 +23,16 @@ use tokio::net::TcpStream;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Overall request timeout for outbound HTTP(S) and Gemini requests.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum Gemini request URL length in octets (excluding CRLF) per the Gemini specification.
+pub const GEMINI_URL_MAX_BYTES: usize = 1024;
 /// Maximum Gemini response status header length including CRLF (`2 + 1 + 1024 = 1027` bytes).
 pub const GEMINI_HEADER_MAX_BYTES: u64 = 1027;
 /// Maximum compiled regex size (1 MiB) in `SEARCH` / `LIST`.
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Maximum number of results returned by `perform_search`.
 pub const MAX_SEARCH_RESULTS: usize = 100;
+/// Hard upper bound on directories visited or queued during a single `perform_search` traversal.
+pub const MAX_SEARCH_VISITED_DIRS: usize = 4096;
 
 /// Custom error type used by [`SafeDnsResolver`] so SSRF rejections are preserved in error chains.
 #[derive(Debug, Clone)]
@@ -394,9 +399,25 @@ pub fn parse_gemini_url(url: &str) -> Result<(String, u16, String)> {
     if !trimmed.starts_with("gemini://") {
         return Err(anyhow::anyhow!("URL does not start with gemini://"));
     }
+    if trimmed.len() > GEMINI_URL_MAX_BYTES {
+        return Err(anyhow::anyhow!(
+            "Gemini URL exceeds maximum length of {GEMINI_URL_MAX_BYTES} bytes"
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(anyhow::anyhow!(
+            "Gemini URL must not contain control characters"
+        ));
+    }
     let parsed = reqwest::Url::parse(trimmed)?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(anyhow::anyhow!("Gemini URL must not contain userinfo"));
+    }
+    let canonical = parsed.as_str();
+    if canonical.len() > GEMINI_URL_MAX_BYTES {
+        return Err(anyhow::anyhow!(
+            "Canonical Gemini URL exceeds maximum length of {GEMINI_URL_MAX_BYTES} bytes"
+        ));
     }
     let host = parsed
         .host_str()
@@ -404,7 +425,7 @@ pub fn parse_gemini_url(url: &str) -> Result<(String, u16, String)> {
         .ok_or_else(|| anyhow::anyhow!("Gemini URL is missing a host"))?;
     let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
     let port = parsed.port().unwrap_or(1965);
-    Ok((host_unbracketed.to_string(), port, trimmed.to_string()))
+    Ok((host_unbracketed.to_string(), port, canonical.to_string()))
 }
 
 /// Read an async byte stream incrementally, aborting immediately if size exceeds `max_size`.
@@ -614,14 +635,29 @@ pub fn check_file_path(path: &Path, allowed_dirs: &[PathBuf]) -> bool {
     resolve_safe_file_path(path, allowed_dirs).is_some()
 }
 
-/// Read a local regular file incrementally via `tokio::fs::File`, enforcing `max_size`.
+/// Read a local regular file incrementally via `open_regular_nofollow` + `tokio::fs::File`,
+/// enforcing `max_size` without following symlinks or blocking on FIFOs/device nodes.
 pub async fn read_file_bounded(
     path: &Path,
     max_size: u64,
 ) -> std::result::Result<Vec<u8>, FetchError> {
-    let mut file = tokio::fs::File::open(path)
+    let path_owned = path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || open_regular_nofollow(&path_owned))
         .await
-        .map_err(|e| FetchError::NotFound(e.to_string()))?;
+        .map_err(|e| FetchError::Other(e.to_string()))?
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied => {
+                FetchError::Forbidden(e.to_string())
+            }
+            std::io::ErrorKind::NotFound => FetchError::NotFound(e.to_string()),
+            _ if std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.file_type().is_symlink()) =>
+            {
+                FetchError::Forbidden(e.to_string())
+            }
+            _ => FetchError::NotFound(e.to_string()),
+        })?;
+    let mut file = tokio::fs::File::from_std(std_file);
     let metadata = file
         .metadata()
         .await
@@ -836,21 +872,29 @@ pub fn perform_search(query: &str, config: &Config) -> Vec<(String, PathBuf)> {
         }
     }
 
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut visited_dirs: BoundedSet<PathBuf> = BoundedSet::new(MAX_SEARCH_VISITED_DIRS);
+    let mut dirs_to_visit: BoundedVecDeque<(PathBuf, u32)> =
+        BoundedVecDeque::new(MAX_SEARCH_VISITED_DIRS);
     for dir in &config.allowed_dirs {
-        if results.len() >= MAX_SEARCH_RESULTS {
+        if results.len() >= MAX_SEARCH_RESULTS || visited_dirs.len() >= MAX_SEARCH_VISITED_DIRS {
             break;
         }
         let Ok(canon_root) = dir.canonicalize() else {
             continue;
         };
-        let mut dirs_to_visit = vec![(canon_root, 0)];
-        while let Some((current_dir, depth)) = dirs_to_visit.pop() {
+        dirs_to_visit.clear();
+        let _ = dirs_to_visit.push_back_or_drop((canon_root, 0));
+        while let Some((current_dir, depth)) = dirs_to_visit.pop_front() {
             if results.len() >= MAX_SEARCH_RESULTS {
                 break;
             }
-            if depth > config.max_search_depth || !visited_dirs.insert(current_dir.clone()) {
+            if depth > config.max_search_depth {
                 continue;
+            }
+            match visited_dirs.try_insert(current_dir.clone()) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
             }
             let Ok(read_dir) = std::fs::read_dir(&current_dir) else {
                 continue;
@@ -886,7 +930,7 @@ pub fn perform_search(query: &str, config: &Config) -> Vec<(String, PathBuf)> {
                     {
                         continue;
                     }
-                    dirs_to_visit.push((safe_path, depth + 1));
+                    let _ = dirs_to_visit.push_back_or_drop((safe_path, depth + 1));
                 } else if meta.is_file() {
                     let filename = safe_path.file_name().and_then(|f| f.to_str()).unwrap_or("");
                     if re.is_match(filename) {
@@ -903,16 +947,40 @@ pub fn perform_search(query: &str, config: &Config) -> Vec<(String, PathBuf)> {
     results
 }
 
-fn sha256_file_streaming(path: &Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
+fn sha256_file_streaming(
+    path: &Path,
+    max_item_size: u64,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> String {
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return String::new();
+    }
+    let Ok(file) = open_regular_nofollow(path) else {
         return String::new();
     };
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
+    };
+    if !metadata.is_file() || metadata.len() > max_item_size {
+        return String::new();
+    }
+    let mut limited = file.take(max_item_size.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
     loop {
-        match file.read(&mut buf) {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            return String::new();
+        }
+        match limited.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > max_item_size {
+                    return String::new();
+                }
+                hasher.update(&buf[..n]);
+            }
             Err(_) => return String::new(),
         }
     }
@@ -920,9 +988,17 @@ fn sha256_file_streaming(path: &Path) -> String {
 }
 
 /// Compile a `text/markdown` bibliographic index document for `LIST` / large `SEARCH` responses.
-pub fn compile_list_document(query: &str, results: &[(String, PathBuf)]) -> String {
+pub fn compile_list_document(
+    query: &str,
+    results: &[(String, PathBuf)],
+    max_item_size: u64,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> String {
     let mut doc = format!("# Bibliographic Index: {}\n\n", query);
     for (uri, path) in results {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
         let filename = path
             .file_name()
             .and_then(|f| f.to_str())
@@ -936,7 +1012,14 @@ pub fn compile_list_document(query: &str, results: &[(String, PathBuf)]) -> Stri
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let hash_hex = sha256_file_streaming(path);
+        let hash_hex = if metadata
+            .as_ref()
+            .is_some_and(|m| m.is_file() && m.len() <= max_item_size)
+        {
+            sha256_file_streaming(path, max_item_size, cancel_rx)
+        } else {
+            String::new()
+        };
         let mime = guess_mime_type(path);
 
         doc.push_str(&format!("### {}\n\n", filename));
@@ -979,6 +1062,28 @@ mod tests {
         assert_eq!(port, 1967);
 
         assert!(parse_gemini_url("gemini:///no-host").is_err());
+    }
+
+    #[test]
+    fn test_parse_gemini_url_rejects_control_chars_and_oversized() {
+        assert!(parse_gemini_url("gemini://example.com/a\r\nb").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\nb").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\tb").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\0b").is_err());
+        assert!(parse_gemini_url("gemini://example.com/a\x7fb").is_err());
+
+        let prefix = "gemini://example.com/";
+        let exact = format!("{prefix}{}", "a".repeat(1024 - prefix.len()));
+        assert_eq!(exact.len(), 1024);
+        assert!(parse_gemini_url(&exact).is_ok());
+
+        let too_long = format!("{prefix}{}", "a".repeat(1025 - prefix.len()));
+        assert_eq!(too_long.len(), 1025);
+        assert!(parse_gemini_url(&too_long).is_err());
+
+        // Returned URL must be the canonicalized form from Url::parse, not raw input.
+        let (_, _, canonical) = parse_gemini_url("gemini://example.com/a b").unwrap();
+        assert_eq!(canonical, "gemini://example.com/a%20b");
     }
 
     #[test]
@@ -1047,10 +1152,45 @@ mod tests {
         std::fs::write(&file1, b"pdf content").unwrap();
 
         let results = vec![("file:///path/guide.pdf".to_string(), file1)];
-        let doc = compile_list_document("guide", &results);
+        let doc = compile_list_document("guide", &results, 1024, None);
         assert!(doc.contains("# Bibliographic Index: guide"));
         assert!(doc.contains("Title**: guide.pdf"));
         assert!(doc.contains("MIME**: application/pdf"));
+    }
+
+    #[test]
+    fn test_compile_list_document_skips_oversized_file_and_honors_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let small = temp.path().join("small.bin");
+        let big = temp.path().join("big.bin");
+        let small_data = vec![0xAAu8; 32];
+        let big_data = vec![0xBBu8; 128];
+        std::fs::write(&small, &small_data).unwrap();
+        std::fs::write(&big, &big_data).unwrap();
+
+        let expected_small_hash = hex::encode(Sha256::digest(&small_data));
+        let expected_big_hash = hex::encode(Sha256::digest(&big_data));
+
+        let results = vec![
+            (format!("file://{}", small.display()), small.clone()),
+            (format!("file://{}", big.display()), big.clone()),
+        ];
+
+        let doc = compile_list_document("files", &results, 64, None);
+        assert!(doc.contains(&expected_small_hash));
+        assert!(
+            !doc.contains(&expected_big_hash),
+            "oversized file must not be hashed"
+        );
+        assert!(sha256_file_streaming(&big, 64, None).is_empty());
+        assert_eq!(sha256_file_streaming(&small, 32, None), expected_small_hash);
+        assert!(sha256_file_streaming(&small, 31, None).is_empty());
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let _ = tx.send(true);
+        let cancelled_doc = compile_list_document("files", &results, 1024, Some(&rx));
+        assert!(!cancelled_doc.contains("small.bin"));
+        assert!(!cancelled_doc.contains("big.bin"));
     }
 
     #[test]
@@ -1440,5 +1580,29 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(gem_err, FetchError::Forbidden(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_read_file_bounded_rejects_fifo_and_symlink_without_blocking() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&real, b"hello")?;
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let link_err = read_file_bounded(&link, 1024).await;
+        assert!(matches!(link_err, Err(FetchError::Forbidden(_))));
+
+        let fifo = dir.path().join("named.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+        assert!(status.success());
+
+        let start = std::time::Instant::now();
+        let fifo_err = read_file_bounded(&fifo, 1024).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(matches!(fifo_err, Err(FetchError::Forbidden(_))));
+        assert!(sha256_file_streaming(&fifo, 1024, None).is_empty());
+        Ok(())
     }
 }
